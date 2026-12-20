@@ -16,7 +16,7 @@ DEFAULT_FIRST_AGENT_MESSAGE, so the memory block cannot influence it.
 
 Main env vars (all read once at import): MEMSEL_DOMAIN, MEMSEL_MEMORY_BASE, TAU2_ROOT,
 MEMSEL_AGENT_LLM / _BASES / _API_KEY / _TEMP / _TOP_P / _MAX_TOKENS / _CHAT_TEMPLATE_KWARGS,
-BEDROCK_BASE_URL, MEMSEL_USER_MAX_TOKENS, MEMSEL_MAX_STEPS, MEMSEL_AGENT_CONC_PER_CARD,
+BEDROCK_BASE_URL, MEMSEL_USER_LLM / _BASE_URL / _API_KEY / _MAX_TOKENS, MEMSEL_MAX_STEPS, MEMSEL_AGENT_CONC_PER_CARD,
 MEMSEL_USER_CONC, MEMSEL_SIM_DUMP, MEMSEL_LLM_TIMING. Each is described where it is read.
 """
 import collections, copy, itertools, json, os, re, sys, threading, traceback
@@ -75,9 +75,8 @@ def _client_for(api_base, api_key):
 
     Keyed by the pair, not the base alone, because a remote agent model can share its host with
     the user simulator (MEMSEL_AGENT_BASES equal to USER_ARGS['api_base']); a base-only cache
-    would give both roles one pool and their calls would queue behind each other. The agent
-    always passes an explicit api_key (MEMSEL_AGENT_API_KEY) and the user never does, so the pair
-    separates them.
+    would give both roles one pool and their calls would queue behind each other. The default hosted user passes no explicit key. Local roles using the
+    same endpoint and key share a pool.
     """
     base = (api_base or '').rstrip('/')
     if not base: return None
@@ -108,10 +107,9 @@ litellm.completion = _completion_split_pools
 # split pools silently never engage.
 tau2.utils.llm_utils.completion = _completion_split_pools
 
-# Turn cap for one simulation (tau2's default is 200). Normal conversations end far below 100, so
-# the cap only stops runs that have already gone wrong (e.g. an agent looping on a tool). If
-# legitimate conversations hit it, termination reads MAX_STEPS instead of USER_STOP; raise it.
-MAX_STEPS = int(os.environ.get('MEMSEL_MAX_STEPS', '100'))
+# Appendix H evaluation cap, measured in tau2 orchestrator steps.
+# Training requests may pass their own max_steps explicitly.
+MAX_STEPS = int(os.environ.get('MEMSEL_MAX_STEPS', '50'))
 
 # The agent model, as the vLLM servers advertise it (--served-model-name). To swap the agent the
 # servers must be started with the matching --served-model-name AND --tool-call-parser (hermes for
@@ -147,16 +145,21 @@ AGENT_MAX_TOKENS = int(os.environ.get('MEMSEL_AGENT_MAX_TOKENS', '4096'))
 # Comma-separated agent server URLs, all serving the same model.
 AGENT_BASES = [b for b in os.environ.get(
     'MEMSEL_AGENT_BASES', 'http://127.0.0.1:8020/v1,http://127.0.0.1:8022/v1').split(',') if b]
-USER_LLM = 'openai/zai.glm-4.7'
+# Optional OpenAI-compatible simulator, e.g. openai/Qwen3-4B-Instruct-2507.
+USER_LLM = os.environ.get('MEMSEL_USER_LLM', 'openai/zai.glm-4.7')
 # User-simulator reply cap (MEMSEL_USER_MAX_TOKENS, default 512). The endpoint reserves
 # `input_tokens + max_tokens` against its input tokens-per-minute quota at admission and has no
 # request-rate quota, so a small reservation is what leaves room for concurrency. User turns are
 # far shorter than 512 tokens.
 # https://docs.aws.amazon.com/bedrock/latest/userguide/quotas-mantle.html
-# The user simulator (and the NL-assertion judge below) is reached through BEDROCK_BASE_URL, an
-# OpenAI-compatible endpoint; it is also read from TAU2_ROOT's .env.
-USER_ARGS = {'api_base': os.environ.get('BEDROCK_BASE_URL', 'https://bedrock-mantle.us-east-1.api.aws/v1'),
+# The simulator defaults to the judge endpoint. Override it independently for local serving.
+_BEDROCK_BASE = os.environ.get('BEDROCK_BASE_URL', 'https://bedrock-mantle.us-east-1.api.aws/v1')
+USER_ARGS = {'api_base': os.environ.get('MEMSEL_USER_BASE_URL', _BEDROCK_BASE),
              'temperature': 0, 'max_tokens': int(os.environ.get('MEMSEL_USER_MAX_TOKENS', '512'))}
+
+# Avoid sending a hosted credential to a custom simulator.
+if os.environ.get('MEMSEL_USER_BASE_URL') or os.environ.get('MEMSEL_USER_API_KEY'):
+    USER_ARGS['api_key'] = os.environ.get('MEMSEL_USER_API_KEY') or 'local'
 
 # tau2 hardcodes the NL-assertion judge to gpt-4.1 on api.openai.com. Here OPENAI_API_KEY holds
 # the user-simulator endpoint's key, so that call would fail during grading and the finished
@@ -164,7 +167,7 @@ USER_ARGS = {'api_base': os.environ.get('BEDROCK_BASE_URL', 'https://bedrock-man
 # on evaluator_nl_assertions itself because that module did `from tau2.config import ...` at
 # import time, so patching tau2.config would come too late.
 NL_JUDGE = 'openai/zai.glm-4.7'
-NL_JUDGE_ARGS = {'api_base': USER_ARGS['api_base'], 'temperature': 0, 'max_tokens': 4096}
+NL_JUDGE_ARGS = {'api_base': _BEDROCK_BASE, 'temperature': 0, 'max_tokens': 4096}
 _FENCE = re.compile(r"^\s*```(?:json)?\s*\n(.*?)\n?\s*```\s*$", re.S)
 
 
@@ -304,6 +307,7 @@ def run_one(task_id, opening, folders, seed=0, agent_base=None, max_steps=MAX_ST
             'action_total': len(ac),
             'reward': float(sim.reward_info.reward),
             'termination': str(sim.termination_reason),
+            'user_tool_calls': sum(len(m.tool_calls or []) for m in sim.messages if isinstance(m, UserMessage)),
             'n_messages': len(sim.messages), 'agent_base': base}
 
 

@@ -51,6 +51,8 @@ trap cleanup EXIT
 
 say "start (model $MODEL, tau2 port $TAUPORT, smoke=$SMOKE, openings '$OPENINGS' x $TRIALS seeds)"
 cd "$(dirname "$SERVICE")"
+# Bank construction retains the released 100-step rollout setting.
+export MEMSEL_MAX_STEPS="${MEMSEL_MAX_STEPS:-100}"
 MEMSEL_AGENT_BASES="$APIBASE" MEMSEL_AGENT_API_KEY="$APIKEY" \
 MEMSEL_AGENT_LLM="$MODEL" MEMSEL_AGENT_TEMP=1.0 MEMSEL_AGENT_MAX_TOKENS=1024 \
 MEMSEL_AGENT_CONC_PER_CARD=64 MEMSEL_SIM_DUMP="$OUT/sims.jsonl" \
@@ -81,7 +83,7 @@ cat > "$OUT/meta.json" <<META
  "agent_model":"$MODEL","agent_temp":1.0,"agent_max_tokens":1024,
  "trials":$TRIALS,"openings":"$OPENINGS",
  "note":"4 sampled openings x 2 tau2 seeds = 8 sims/task",
- "user_model":"zai.glm-4.7","user_temp":0.0,"max_steps":100,"dedup":false,
+ "user_model":"zai.glm-4.7","user_temp":0.0,"max_steps":$MEMSEL_MAX_STEPS,"dedup":false,
  "grader":"tau2 own grader","smoke":$SMOKE,
  "purpose":"no-memory train rollouts for memory construction",
  "started":"$(date -u +%Y-%m-%dT%H:%M:%SZ)","sims":$(cat "$OUT"/k0.op*.jsonl 2>/dev/null | wc -l)}
