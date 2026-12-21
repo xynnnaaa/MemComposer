@@ -1,4 +1,4 @@
-"""Evaluate Top-1 or best_validation_loss with the same Telecom executor as the baselines."""
+"""Evaluate Top-1, SFT or RL with the same Telecom executor as the baselines."""
 import ast
 import hashlib
 import json
@@ -16,8 +16,7 @@ from .model import SegmentPointerPolicy
 
 
 @torch.inference_mode()
-def plan():
-    path = Path('memory_selector/checkpoint/best_validation_loss.ckpt')
+def plan(path=Path('memory_selector/checkpoint/best_validation_loss.ckpt'), *, rl=False):
     ckpt = torch.load(path, map_location='cpu', weights_only=True)
     model = SegmentPointerPolicy()
     model.load_state_dict(ckpt['selector_state_dict'])
@@ -36,7 +35,7 @@ def plan():
         assert ids and e['n_trials'] == 4 and not set(e['source_task_ids']) & {e['task_id']}
         plans[i] = dict(task=e['task_id'], opening=e['opening'], pool=e['folders'],
                         new=[j+1 for j in ids])
-    return plans, ckpt['epoch']
+    return plans, ckpt['step' if rl else 'epoch']
 
 
 def top1_plan():
@@ -85,6 +84,12 @@ def sft_matches(plans, seeds):
 def main():
     if os.environ.get('TEST_SELECTOR') == 'top1':
         plans, label = top1_plan(), 'Top-1 Retrieval'
+    elif os.environ.get('TEST_SELECTOR') == 'rl':
+        path = Path(os.environ['RL_CHECKPOINT'])
+        if hashlib.sha256(path.read_bytes()).hexdigest() != os.environ['RL_SHA256']:
+            raise ValueError("RL checkpoint changed before evaluation")
+        plans, step = plan(path, rl=True)
+        label = f'RL step {step} sha256 {os.environ["RL_SHA256"]}'
     else:
         plans, epoch = plan()
         label = f'SFT best_validation_loss epoch {epoch}'

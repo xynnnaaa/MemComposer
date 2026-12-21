@@ -1,4 +1,4 @@
-# Telecom 轻量级记忆选择器 SFT
+# Telecom 轻量级记忆选择器 SFT 与 RL
 
 在 MemComposer 项目根目录运行。训练输入来自已发布的 Qwen Telecom Parquet 和记忆库。模型只接收用户开场白向量、10 条候选的 digest 向量及窗口内排名。真实任务结构仅供离线制标、划分和指标统计使用。
 
@@ -61,3 +61,51 @@ python -m unittest -v memory_selector.test_sft
 ```
 
 单元测试只用合成张量和临时文件，不需要外部 API 或预训练权重。
+
+## 第二阶段 · Telecom RL
+
+从 `memory_selector/checkpoint/best_validation_loss.ckpt` 加载第一阶段策略，重新初始化 AdamW。仅训练原有 3,417,857 参数的 Pointer Network。开场、候选池、冻结的向量和注入顺序均与 SFT 一致。可用 `--checkpoint PATH` 更换起点，或在独立输出目录加 `--from-scratch` 做无预热对照。
+
+### 数据和目标
+
+- 复用 `prepare` 的划分。训练 42 题 × 4 个开场 × 2 个窗口，两个窗口分别使用局部索引 0–9。验证仅取 11 题 × 4 个开场的第一个窗口。训练和选模均不读测试样本。RL 会丢弃伪标签及覆盖掩码。
+- [rl.py](rl.py) 在同一开场和窗口内独立采样 8 次，温度 1，至少选 1 条。关闭 Dropout，保留原始动作顺序及有效 STOP 的梯度。注入执行器前按检索排名排序。不同路径即使得到同一集合，仍各自进入策略损失。
+- [rl_trials.py](rl_trials.py) 复用 `glm_telecom` 和 `tau2_runner.run_one`，用 Qwen3-4B-Instruct-2507 执行、GLM-4.7 模拟用户。每个集合用相同的 8 个种子取任务成功率，训练每次最多 70 步，到上限记 0。一次更新内按任务、开场、有序记忆、种子和步数上限去重。相同集合组成的整组无需模拟。
+- 按原始成功率过滤零方差组。每轮抽 16 个不同样本，最多 4 轮，按采样顺序收集前 8 个有效组。达到上限后用已收集的有效组更新，若为零则停止并保留诊断。每个更新重新采样，不跨更新复用奖励。
+- 每条路径的奖励为 `R = 成功率 - 0.02 × max(0, k - 7)`，不加覆盖率、部分得分或文本格式惩罚。优势为 `A = R - mean_group(R)`，不除以标准差。最小化 `-mean(stop_gradient(A) × log_prob + 1e-4 × entropy)`，两项均按有效动作求和。每批单次 REINFORCE 更新，学习率 1e-5，梯度范数上限 1。
+- 默认 30 次更新，每 5 步保存并验证。验证按贪心选择，每个开场用原有 4 个种子、100 步上限，按不含惩罚的 Pass¹ 选模，另报四次全成功的开场比例 Pass⁴。
+
+### 运行方式与开销
+
+先完成 SFT，保留原来的 `runs/memory_selector/data/`、`embeddings.npz` 和 checkpoint。离线测试不需要 API 或真实权重。
+
+```bash
+python -m unittest -v memory_selector.test_sft memory_selector.test_rl
+bash memory_selector/run_rl.sh --help
+```
+
+以下训练和测试会调用付费 GLM。使用之前 Telecom 复现实验的环境和本地 `runfile/.env`。脚本会加载已有的 `runfile/settings.sh`，也可直接设置 `MODEL` 为本地 Qwen 执行器路径。默认启动本地 vLLM，端口 18231。复用已运行的同名执行器可设置 `RL_REUSE_EXECUTOR=1 RL_AGENT_PORT=端口号`。
+
+先做小规模试跑，关闭验证。每轮最多 8 × 4 × 4 = 128 次模拟，不含重试。以下 3 步最多各采样两轮，累计预算 768 次。一次模拟可产生多轮 GLM 请求，模拟次数上限并非金额上限。
+
+```bash
+bash memory_selector/run_rl.sh --out runs/memory_selector/rl_pilot \
+  --steps 3 --group-size 4 --trials 4 --batch 4 --gen-batch 8 \
+  --max-rounds 2 --eval-every 0 --max-simulations 768
+```
+
+正式训练每轮去重前最多 16 × 8 × 8 = 1024 次模拟，每次验证最多 176 次。下例将累计模拟尝试次数限制在 5000，可能在完成 30 步前暂停。预算包含重试和验证。恢复时沿用原命令和输出目录，加 `--resume` 并按需提高累计上限。
+
+```bash
+bash memory_selector/run_rl.sh --out runs/memory_selector/rl --max-simulations 5000
+# 仅在上次训练未完成且决定增加预算时运行
+bash memory_selector/run_rl.sh --out runs/memory_selector/rl --resume --max-simulations 10000
+```
+
+[train_rl.py](train_rl.py) 每步原子保存 `last.ckpt` 和按步编号的 JSON 指标。每轮采样使用由训练步数、轮次和基础种子确定的随机种子。`groups_*.jsonl` 记录动作、集合、各次成败和优势，整组相同时成功率为 null。`trials.sqlite` 保存模拟进度，需与 checkpoint 一同保留。接口异常默认重试一次，仍失败则中止，恢复时复用该步已完成的模拟。恢复时不要更换向量、记忆库或执行器。若整步没有有效组，原配置重放会得到相同结果，应先检查日志和奖励，再另开实验。
+
+仅在完成选模后单独运行官方 40 题。该命令另计 40 × 4 次有效模拟，沿用原评测重试逻辑，不计入训练预算。日志按 checkpoint 的 SHA-256 区分，可用同一命令恢复。关闭验证的试跑可以改用 `last.ckpt`。
+
+```bash
+bash memory_selector/run_rl.sh test40 runs/memory_selector/rl/best_validation_pass1.ckpt
+```
